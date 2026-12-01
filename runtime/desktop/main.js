@@ -253,9 +253,32 @@ function movePetTo(x, y) {
   // 慢速拖过边缘或拔掉副屏之后窗口就留在可视区外，进程还活着、客户端那只
   // 又被藏起来 —— 两只都看不见，只能重启宿主。
   const safe = clampToDisplay(Math.round(x), Math.round(y));
-  const nx = safe.x;
-  const ny = safe.y;
-  win.setPosition(nx, ny);
+  // 2026-12-01：clampToDisplay 只要算出一个 NaN（area / petBox 任一字段坏掉），
+  // 传进 setPosition 就是每秒几十次的未捕获异常（桌面 helper 卡住、宠物不再动）。
+  // 这里再兜一层：不是有限数就干脆不动，留一条带现场的日志，别让异常打断 tick。
+  const nx = Number.isFinite(safe?.x) ? safe.x : Math.round(x);
+  const ny = Number.isFinite(safe?.y) ? safe.y : Math.round(y);
+  if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
+    log(
+      'movePetTo 放弃（坐标不可用）x=' +
+        x +
+        ' y=' +
+        y +
+        ' safe=' +
+        JSON.stringify(safe) +
+        ' petWidth=' +
+        petWidth +
+        ' curBounds=' +
+        JSON.stringify(curBounds),
+    );
+    return;
+  }
+  try {
+    win.setPosition(nx, ny);
+  } catch (error) {
+    log('setPosition 失败 ' + nx + ',' + ny + '：' + (error?.message ?? error));
+    return;
+  }
   curBounds.x = nx;
   curBounds.y = ny;
   requestedBounds = `${nx},${ny},${curBounds.width},${curBounds.height}`;
@@ -284,6 +307,16 @@ function displayOf(bounds = curBounds) {
 function clampToDisplay(x, y, width = curBounds.width, height = curBounds.height) {
   const area = displayOf({ x, y, width, height }).workArea;
   const box = petBoxIn(width, height);
+  // 2026-12-01：area 或 petBox 只要有一个字段不是有限数，下面四条边界就全变 NaN，
+  // 一路传到 win.setPosition 变成未捕获异常。宁可这一帧不夹边界，也不能崩。
+  const finiteArea =
+    area &&
+    [area.x, area.y, area.width, area.height].every((n) => Number.isFinite(n)) &&
+    [box.x, box.y, box.w, box.h].every((n) => Number.isFinite(n));
+  if (!finiteArea) {
+    log('clampToDisplay 兜底（area/box 非法）' + JSON.stringify({ area, box, width, height }));
+    return { x: Math.round(x), y: Math.round(y) };
+  }
   const minX = area.x - box.x;
   const maxX = area.x + area.width - box.x - box.w;
   const minY = area.y - box.y;
