@@ -546,6 +546,8 @@ let THINK_DELAY_MS = 4_000;
   })();
   let voiceAudio = null;
   let voiceToken = 0;
+  /** 2026-12-18：宿主统一存的语音/安静开关，本地已 seed 过的标记 */
+  const prefsSeedSent = { voiceOn: false, quiet: false };
   // 最近一次播音的结果。排障时 __petDeskTest.speak 会把它一起带出来 ——
   // 浏览器里没声音是「没合成」还是「被自动播放策略拦了」，只看这个就分得清。
   let voiceLast = { at: 0, state: 'idle', bytes: 0, error: '' };
@@ -596,9 +598,9 @@ let THINK_DELAY_MS = 4_000;
         voiceLast = { at: Date.now(), state: 'http-' + res.status, bytes: 0, error: '' };
         return;
       }
-      if (mine !== voiceToken) return;
+      if (!voiceOn || mine !== voiceToken) return;
       const blob = await res.blob();
-      if (mine !== voiceToken) return;
+      if (!voiceOn || mine !== voiceToken) return;
       voiceLast = { at: Date.now(), state: 'loaded', bytes: blob.size, error: '' };
       const url = URL.createObjectURL(blob);
       if (voiceAudio) {
@@ -631,21 +633,44 @@ let THINK_DELAY_MS = 4_000;
   }
 
   /**
-   * 「念不念出声」的开关。默认念；右键菜单里能关，关掉的状态记在 localStorage。
+   * 2026-12-18：彻底停掉当前播音，并让还在路上的 TTS 请求全部作废。
+   * 以前关开关只 pause 了一下，fetch 还没回来的那条会照旧 new Audio().play()。
    */
-  function toggleVoice() {
+  function stopVoicePlayback() {
+    voiceToken += 1;
+    const a = voiceAudio;
+    voiceAudio = null;
+    if (a) {
+      try {
+        a.pause();
+        URL.revokeObjectURL(a.src);
+      } catch {
+        /* 已经停了 */
+      }
+    }
+  }
+
+  /**
+   * 「念不念出声」的开关。默认念；右键菜单里能关，关掉的状态记在 localStorage，
+   * 并同步到宿主（桌面端与 DSH 挂件共用这一份）。
+   */
+  async function toggleVoice() {
     voiceOn = !voiceOn;
     try {
       localStorage.setItem('pet-brain:voice', voiceOn ? '1' : '0');
     } catch {
       /* 存不了就算了，这次会话照用 */
     }
-    if (!voiceOn && voiceAudio) {
-      try {
-        voiceAudio.pause();
-      } catch {
-        /* 已经停了 */
-      }
+    if (!voiceOn) stopVoicePlayback();
+    // 先让宿主记住再确认：关掉之后宿主会拒绝对 /tts 的合成请求（多端兜底）
+    try {
+      await api('/pet-brain/prefs', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ voiceOn }),
+      });
+    } catch {
+      /* 宿主暂时不在：本地已经生效 */
     }
     say(voiceOn ? '行，我念出声' : '好，我就显示字', 6000, '');
   }
@@ -1631,6 +1656,11 @@ let THINK_DELAY_MS = 4_000;
     } catch {
       /* localStorage 不可用：这次会话里生效就行 */
     }
+    void api('/pet-brain/prefs', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ quiet }),
+    }).catch(() => {});
     say(quiet ? '好，那我少说点' : '行，那我多说点', 8000, '', { record: true });
     // 刚把自动互动打开：别等下一轮随机间隔，马上试一次
     if (!quiet) scheduleChatter(5_000);
@@ -2044,6 +2074,75 @@ let THINK_DELAY_MS = 4_000;
    * 旧的那轮后到就把 state 覆盖成旧值："刚干完活"被误判成"还在干活"，
    * 桌宠的动作跟着来回倒。只认最新那次。
    */
+  /**
+   * 2026-12-18：把宿主统一存的语音/安静开关同步到本窗口。
+   * 宿主说 null（还没人设过）时，拿本地已有的值 seed 一次 —— 老用户在
+   * 桌面端关过语音的，升级后不会被默认开重新翻回来。
+   */
+  async function syncHostPrefs(p) {
+    if (!p || typeof p !== 'object') return;
+    if (typeof p.voiceOn === 'boolean') {
+      if (p.voiceOn !== voiceOn) {
+        voiceOn = p.voiceOn;
+        try {
+          localStorage.setItem('pet-brain:voice', voiceOn ? '1' : '0');
+        } catch {
+          /* 存不了就算了 */
+        }
+        if (!voiceOn) stopVoicePlayback();
+        try {
+          buildMenu();
+        } catch {
+          /* 菜单还没建 */
+        }
+      }
+    } else if (!prefsSeedSent.voiceOn) {
+      prefsSeedSent.voiceOn = true;
+      try {
+        const raw = localStorage.getItem('pet-brain:voice');
+        if (raw === '0' || raw === '1') {
+          void api('/pet-brain/prefs', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ seed: true, voiceOn: raw !== '0' }),
+          }).catch(() => {});
+        }
+      } catch {
+        /* 忽略 */
+      }
+    }
+    if (typeof p.quiet === 'boolean') {
+      if (p.quiet !== quiet) {
+        quiet = p.quiet;
+        try {
+          localStorage.setItem(QUIET_KEY, quiet ? '1' : '0');
+        } catch {
+          /* 忽略 */
+        }
+        if (!quiet) scheduleChatter(5_000);
+        try {
+          buildMenu();
+        } catch {
+          /* 菜单还没建 */
+        }
+      }
+    } else if (!prefsSeedSent.quiet) {
+      prefsSeedSent.quiet = true;
+      try {
+        const raw = localStorage.getItem(QUIET_KEY);
+        if (raw === '0' || raw === '1') {
+          void api('/pet-brain/prefs', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ seed: true, quiet: raw === '1' }),
+          }).catch(() => {});
+        }
+      } catch {
+        /* 忽略 */
+      }
+    }
+  }
+
   let pollSeq = 0;
   async function poll() {
     // 2026-11-12 修（桌宠审计）：轮询没有「上一次还在跑」的闸。
@@ -2060,6 +2159,7 @@ let THINK_DELAY_MS = 4_000;
       const st = await api('/pet-brain/state');
       if (mySeq !== pollSeq) return; // 已经有更新的结果了，这次作废
       state = st;
+      await syncHostPrefs(st?.prefs);
       if (!polledOnce) {
         polledOnce = true;
         ping('state.ok', `mood=${state?.mood?.mood ?? '?'} actions=${state?.actions?.length ?? 0}`);

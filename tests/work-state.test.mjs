@@ -1,5 +1,5 @@
 /** 桌宠的「刚才出过错」要能过期，不然一次报错挂一整天。 */
-import { recentErrors, renderErrorHint, WORK_ERROR_MEMORY_MS } from 'file:///C:/Users/13176/Documents/dsh-pet-brain/lib/work-state.js'
+import { recentErrors, renderErrorHint, WORK_ERROR_MEMORY_MS } from '../lib/work-state.js'
 
 let pass = 0
 let fail = 0

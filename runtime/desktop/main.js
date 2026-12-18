@@ -195,6 +195,8 @@ let win = null;
 let petWidth = DEFAULT_PET_W;
 /** 渲染进程连续崩溃次数：成功加载一次就清零，用来做重载退避（P2-11）。 */
 let crashReloads = 0;
+/** 稳定存活计时器：加载后 60 秒不崩才清零 crashReloads（2026-12-17 审计） */
+let crashResetTimer = 0;
 /**
  * 当前是否整窗点击穿透（渲染端按光标是否压在宠物身上翻转）。
  *
@@ -479,8 +481,14 @@ function createWindow() {
   });
   // paintWhenInitiallyHidden:false 时 ready-to-show 可能永不触发，补一次兜底
   win.webContents.once('did-finish-load', () => {
-    // 能加载出页面就说明渲染进程是好的，把崩溃计数清零，下次真崩重新从 1s 起退避。
-    crashReloads = 0;
+    // 2026-12-17（审计）：不能一加载成功就清零 —— 渲染进程如果在页面加载完成后才
+    // 确定性崩溃（坏 webm、GPU/OOM），每次 reload 都会触发 did-finish-load 把计数
+    // 清零，退避和「三次停手」永远不触发。改成稳定存活 60 秒后才清零。
+    if (crashResetTimer) clearTimeout(crashResetTimer);
+    crashResetTimer = setTimeout(() => {
+      crashResetTimer = 0;
+      if (win && !win.isDestroyed()) crashReloads = 0;
+    }, 60_000);
     // 句柄要存着：窗口重建（render-process-gone 自愈、second-instance 换源）时
     // 上一轮的排障定时器还在跑，3.5 秒后会打到新窗口上，串成莫名其妙的截图/面板。
     if (debugTimer) clearTimeout(debugTimer);
@@ -657,16 +665,18 @@ function createWindow() {
   win.webContents.on('render-process-gone', (_e, d) => {
     log('renderer gone ' + JSON.stringify(d));
     // 2026-11-11（P2）：以前固定 1 秒重载一次，真崩（OOM/GPU）时变成每秒重建
-    // 一个渲染进程，CPU 和日志一起涨，永远停不下来。改成指数退避，三次后停手
-    // 并把窗口收起 —— 宿主那边的看门狗会把它重新居中/拉起。
+    // 一个渲染进程，CPU 和日志一起涨，永远停不下来。改成指数退避，三次后停手。
+    // 2026-12-17（审计）：稳定存活计时器在崩溃时清掉；>3 次不再 hide 了事 ——
+    // 进程活着、窗口没了，宿主看门狗只看子进程存活会一直以为它好好的。
+    // 现在直接带非零码退出，让长驻的退避重启接管并如实反映状态。
+    if (crashResetTimer) {
+      clearTimeout(crashResetTimer);
+      crashResetTimer = 0;
+    }
     crashReloads += 1;
     if (crashReloads > 3) {
-      log('renderer 连续崩溃 ' + crashReloads + ' 次，停止自动重载');
-      try {
-        if (win && !win.isDestroyed()) win.hide();
-      } catch {
-        /* ignore */
-      }
+      log('renderer 连续崩溃 ' + crashReloads + ' 次，停止自动重载，退出进程交给宿主重启');
+      setTimeout(() => app.exit(1), 50);
       return;
     }
     const delay = 1000 * 2 ** (crashReloads - 1); // 1s / 2s / 4s
@@ -689,6 +699,10 @@ function createWindow() {
 
   win.on('closed', () => {
     log('window closed');
+    if (crashResetTimer) {
+      clearTimeout(crashResetTimer);
+      crashResetTimer = 0;
+    }
     stopPointerPoll();
     // 排障定时器也要清：不清的话窗口关了它还会醒一次，去打一个已销毁的 webContents
     if (debugTimer) {

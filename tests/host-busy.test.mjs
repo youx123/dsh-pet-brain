@@ -44,7 +44,11 @@ payload = { ok: true, value: { enabled: true, at: Date.now(), fired: 2, active: 
 await refreshHostPulse(origin)
 check('老大不说话了就恢复', hostPulse().active === false)
 
-server.close()
+// 等连接收干净再退，避免 Windows 上 libuv 在关句柄时断言
+await new Promise((resolve) => {
+  server.close(resolve)
+  server.closeAllConnections?.()
+})
 
 // Windows 上偶尔删不掉，留着不碍事
 try {
@@ -56,4 +60,4 @@ try {
 const failed = results.filter((r) => !r.ok)
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.ok ? '' : '  ' + r.extra}`)
 console.log(`\n${failed.length === 0 ? 'ALL PASS' : 'FAILED'} ${results.length - failed.length} passed, ${failed.length} failed`)
-process.exit(failed.length === 0 ? 0 : 1)
+process.exitCode = failed.length === 0 ? 0 : 1
