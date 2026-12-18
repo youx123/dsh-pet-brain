@@ -548,6 +548,10 @@ let THINK_DELAY_MS = 4_000;
   let voiceToken = 0;
   /** 2026-12-18：宿主统一存的语音/安静开关，本地已 seed 过的标记 */
   const prefsSeedSent = { voiceOn: false, quiet: false };
+  /** 宿主 prefs 的 rev 与在飞写入序号：旧轮询快照不能把刚点的开关弹回去 */
+  let prefsRev = 0;
+  const prefsSeq = { voiceOn: 0, quiet: 0 };
+  const prefsPending = { voiceOn: 0, quiet: 0 };
   // 最近一次播音的结果。排障时 __petDeskTest.speak 会把它一起带出来 ——
   // 浏览器里没声音是「没合成」还是「被自动播放策略拦了」，只看这个就分得清。
   let voiceLast = { at: 0, state: 'idle', bytes: 0, error: '' };
@@ -655,22 +659,46 @@ let THINK_DELAY_MS = 4_000;
    * 并同步到宿主（桌面端与 DSH 挂件共用这一份）。
    */
   async function toggleVoice() {
-    voiceOn = !voiceOn;
+    const prev = voiceOn;
+    const next = !prev;
+    const seq = ++prefsSeq.voiceOn;
+    prefsPending.voiceOn = seq;
+    voiceOn = next;
     try {
       localStorage.setItem('pet-brain:voice', voiceOn ? '1' : '0');
     } catch {
       /* 存不了就算了，这次会话照用 */
     }
     if (!voiceOn) stopVoicePlayback();
-    // 先让宿主记住再确认：关掉之后宿主会拒绝对 /tts 的合成请求（多端兜底）
     try {
-      await api('/pet-brain/prefs', {
+      // 先让宿主记住再确认：关掉之后宿主会拒绝对 /tts 的合成请求（多端兜底）
+      const r = await api('/pet-brain/prefs', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ voiceOn }),
       });
+      if (prefsPending.voiceOn === seq) {
+        prefsPending.voiceOn = 0;
+        if (r?.prefs && Number.isFinite(r.prefs.rev)) prefsRev = Math.max(prefsRev, r.prefs.rev);
+      }
     } catch {
-      /* 宿主暂时不在：本地已经生效 */
+      if (prefsPending.voiceOn !== seq) return;
+      prefsPending.voiceOn = 0;
+      // 宿主没写成：回滚，别让界面显示关了而宿主还开着
+      voiceOn = prev;
+      try {
+        localStorage.setItem('pet-brain:voice', voiceOn ? '1' : '0');
+      } catch {
+        /* 忽略 */
+      }
+      if (!voiceOn) stopVoicePlayback();
+      try {
+        buildMenu();
+      } catch {
+        /* 菜单还没建 */
+      }
+      say('开关没存上，我再说一遍', 6000, '');
+      return;
     }
     say(voiceOn ? '行，我念出声' : '好，我就显示字', 6000, '');
   }
@@ -1650,7 +1678,11 @@ let THINK_DELAY_MS = 4_000;
   }
 
   function toggleQuiet() {
-    quiet = !quiet;
+    const prev = quiet;
+    const next = !prev;
+    const seq = ++prefsSeq.quiet;
+    prefsPending.quiet = seq;
+    quiet = next;
     try {
       localStorage.setItem(QUIET_KEY, quiet ? '1' : '0');
     } catch {
@@ -1660,7 +1692,28 @@ let THINK_DELAY_MS = 4_000;
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ quiet }),
-    }).catch(() => {});
+    })
+      .then((r) => {
+        if (prefsPending.quiet !== seq) return;
+        prefsPending.quiet = 0;
+        if (r?.prefs && Number.isFinite(r.prefs.rev)) prefsRev = Math.max(prefsRev, r.prefs.rev);
+      })
+      .catch(() => {
+        if (prefsPending.quiet !== seq) return;
+        prefsPending.quiet = 0;
+        quiet = prev;
+        try {
+          localStorage.setItem(QUIET_KEY, quiet ? '1' : '0');
+        } catch {
+          /* 忽略 */
+        }
+        try {
+          buildMenu();
+        } catch {
+          /* 菜单还没建 */
+        }
+        return;
+      });
     say(quiet ? '好，那我少说点' : '行，那我多说点', 8000, '', { record: true });
     // 刚把自动互动打开：别等下一轮随机间隔，马上试一次
     if (!quiet) scheduleChatter(5_000);
@@ -2081,8 +2134,11 @@ let THINK_DELAY_MS = 4_000;
    */
   async function syncHostPrefs(p) {
     if (!p || typeof p !== 'object') return;
+    const rev = Number.isFinite(p.rev) ? p.rev : 0;
+    const fresh = rev >= prefsRev;
+    if (fresh && rev > prefsRev) prefsRev = rev;
     if (typeof p.voiceOn === 'boolean') {
-      if (p.voiceOn !== voiceOn) {
+      if (!prefsPending.voiceOn && fresh && p.voiceOn !== voiceOn) {
         voiceOn = p.voiceOn;
         try {
           localStorage.setItem('pet-brain:voice', voiceOn ? '1' : '0');
@@ -2112,7 +2168,7 @@ let THINK_DELAY_MS = 4_000;
       }
     }
     if (typeof p.quiet === 'boolean') {
-      if (p.quiet !== quiet) {
+      if (!prefsPending.quiet && fresh && p.quiet !== quiet) {
         quiet = p.quiet;
         try {
           localStorage.setItem(QUIET_KEY, quiet ? '1' : '0');

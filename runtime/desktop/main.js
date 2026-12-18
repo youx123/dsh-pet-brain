@@ -171,6 +171,7 @@ app.on('second-instance', (_evt, argv) => {
   if (tok) PET_TOKEN = tok;
   if (next && next !== HOST_ORIGIN) {
     HOST_ORIGIN = next;
+    installHostHeaderHook();
     win.loadFile(path.join(__dirname, 'index.html'), { query: { host: HOST_ORIGIN } });
     return;
   }
@@ -418,7 +419,7 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       // 不开硬件加速时视频更稳；这里保持默认，由 Chromium 选。
       // 必须让首帧照常绘制：paintWhenInitiallyHidden:false 会让渲染器认为窗口一直隐藏，
       // 首帧永远不合成 —— 窗口 visible=true 但屏幕上一片空白（踩过一次）
@@ -447,11 +448,13 @@ function createWindow() {
     log('window.open blocked ' + String(url).slice(0, 120));
     return { action: 'deny' };
   });
+  const entryUrl = require('node:url').pathToFileURL(path.join(__dirname, 'index.html')).href;
   win.webContents.on('will-navigate', (e, url) => {
-    // 只放行自己这份 index.html 的加载（含 ?host= 查询串）
-    if (/^file:\/\/.+\/index\.html(\?|$)/i.test(String(url))) return;
+    // 只放行本窗口自己的 index.html（允许 ?host= 查询串），别的 file:// 路径一律拦
+    const u = String(url);
+    if (u === entryUrl || u.startsWith(entryUrl + '?')) return;
     e.preventDefault();
-    log('will-navigate blocked ' + String(url).slice(0, 120));
+    log('will-navigate blocked ' + u.slice(0, 120));
   });
   // 权限一律不给：一只桌宠不需要摄像头、麦克风、定位、通知
   try {
@@ -1264,20 +1267,17 @@ ipcMain.handle('pet:env', (e) => {
  */
 let watchdog = null;
 
-app.whenReady().then(() => {
-  // 没抢到锁说明已经有宠物在跑：这时候只该退出，别再开一个窗口闪一下
-  if (!gotLock) return;
-  log('app ready');
-  /*
-   * 2026-11-24（DSH 0.2.3 兼容）：桌面窗是 file:// 加载的，页面里 fetch 宿主时
-   * Chromium 会自动补 `Origin: null` 与 `Sec-Fetch-Site: cross-site`；
-   * DSH 的来源闸门（dsh-client-connection 的 isTrustedApiRequest）对这两条全判 false，
-   * 于是 /pet-brain/* 一律 403 —— 宠物视频一个字节都拿不到，桌面窗只剩气泡。
-   * 这里把这两个头抹掉：没有 Origin 就走「同源缺省」分支，闸门放行。
-   * 只对宿主回环地址生效，不碰其它请求。
-   */
+/**
+ * 只对宿主 origin 的 /pet-brain/* 请求抹掉跨源头。
+ * 2026-11-24（DSH 0.2.3 兼容）：桌面窗是 file://，Chromium 自动补 `Origin: null` +
+ * `Sec-Fetch-Site: cross-site`，DSH 来源闸门会 403。这里只放行到宿主 origin 的
+ * pet-brain 请求，避免以前对整个 127.0.0.1:* 放开、被打穿到任意本地端口。
+ * 第二实例换了端口会重新装一遍（onBeforeSendHeaders 同一 URL 模式重复注册是覆盖）。
+ */
+function installHostHeaderHook() {
   try {
-    session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['http://127.0.0.1:*/*'] }, (details, cb) => {
+    const base = HOST_ORIGIN.replace(/\/+$/, '');
+    session.defaultSession.webRequest.onBeforeSendHeaders({ urls: [`${base}/pet-brain/*`] }, (details, cb) => {
       const headers = { ...details.requestHeaders };
       let touched = false;
       for (const k of Object.keys(headers)) {
@@ -1292,6 +1292,13 @@ app.whenReady().then(() => {
   } catch (e) {
     log('webRequest hook 装不上 ' + (e?.stack || String(e)));
   }
+}
+
+app.whenReady().then(() => {
+  // 没抢到锁说明已经有宠物在跑：这时候只该退出，别再开一个窗口闪一下
+  if (!gotLock) return;
+  log('app ready');
+  installHostHeaderHook();
   // 应用菜单在无边框窗口里也会响应 Alt 键，清掉
   Menu.setApplicationMenu(null);
   /*
